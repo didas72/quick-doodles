@@ -1,0 +1,95 @@
+entity main() -> int<8> {
+    0
+}
+
+enum CacheState {
+    idle,
+    read_line{word: uint<2>},
+    flush,
+}
+
+fn sel_bits<#uint Width, #uint Nbits>(source: uint<Width>, offset: uint<{uint::bits_for(Width-1)}>) -> uint<Nbits> {
+    (source >> zext(offset)).trunc::<Nbits>()
+}
+
+fn set_bits<#uint Width, #uint Nbits>(source: uint<Width>, value: uint<Nbits>, offset: uint<{uint::bits_for(Width-1)}>) -> uint<Width> {
+    let mask: uint<Width> = int_to_uint(sext(-1i1)) << zext(offset);
+    let insert: uint<Width> = (zext(value) << zext(offset));
+    (source & ~mask) | insert
+}
+
+struct RamPort {
+    addr: inv uint<32>,
+    data: uint<32>
+}
+
+struct CacheResult {
+    valid: bool,
+    data: uint<32>
+}
+
+// Read only
+// Direct mapping
+// 32b addressing
+// 4 word lines, 16 lines
+// memory is (read_addr, read_value)
+// outputs (value, ready)
+// Expects addr to be held until a value is output
+entity cache_r_dm_32b(clk: clock, rst: bool, en: bool, addr: uint<32>, ram: RamPort) -> CacheResult {
+    // Forward decls
+    decl next_state;
+    decl next_valids;
+    decl next_tags;
+    decl next_lines;
+
+    // Internal state
+    reg(clk) state: CacheState reset(rst: CacheState::idle) = next_state;
+    reg(clk) valids_reg: uint<{1 * 16}> reset(rst: 0u) = next_valids;
+    reg(clk) tags_reg: uint<{24 * 16}> reset(rst: 0) = next_tags;
+    reg(clk) lines_reg: uint<{128 * 16}> reset(rst: 0) = next_lines;
+
+    // Handy shortcuts
+    let tag: uint<24> = (addr >> 8).trunc::<24>();
+    let index: uint<4> = (addr >> 4).trunc::<4>();
+    let offset: uint<2> = (addr >> 2).trunc::<2>();
+    let matched_valid: bool = ((valids_reg >> zext(index)) & 1) != 0;
+    let matched_tag: uint<24> = sel_bits::<384, 24>(tags_reg, index * 24);
+    let matched_line: uint<128> = sel_bits::<2048, 128>(lines_reg, zext(index) << 7);
+    let matched_word: uint<32> = (matched_line >> offset * 32).trunc::<32>();
+    let is_cache_miss: bool = match state {
+        CacheState::idle => en && (!matched_valid || matched_tag != tag),
+        _ => true
+    };
+
+    // Next state logic
+    let next_state: CacheState = match state {
+        CacheState::idle => if en && is_cache_miss { CacheState::read_line(0) } else { CacheState::idle },
+        CacheState::read_line(3) => CacheState::flush,
+        CacheState::read_line(word) => CacheState::read_line(trunc(word+1)),
+        CacheState::flush => CacheState::idle,
+    };
+
+    // Set main memory address to read next cycle
+    set ram.addr = tag.concat(index).concat(match state {
+        CacheState::read_line(word) => word,
+        _ => 0u2,
+    }).concat(0u2);
+
+    // Save read values to cache storage
+    let next_valids = match state {
+        CacheState::flush => set_bits::<16, 1>(valids_reg, 1u1, zext(index)),
+        _ => valids_reg
+    };
+    let next_tags = match state {
+        CacheState::flush => set_bits::<384, 24>(tags_reg, tag, zext(index) * 24u5), // Scuffed width math
+        _ => tags_reg
+    };
+    let next_lines = match state {
+        CacheState::read_line(word) => set_bits::<2048, 32>(lines_reg, ram.data, (zext(index) << 7) | (zext(word) << 5)),
+        CacheState::flush => lines_reg,
+        CacheState::idle => lines_reg
+    };
+
+    CacheResult(en && !is_cache_miss, if matched_valid { matched_word } else { 0 })
+}
+
